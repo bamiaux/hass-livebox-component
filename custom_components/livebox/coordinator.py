@@ -143,7 +143,8 @@ class LiveboxDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.event_stats: Counter[str] = Counter()
         self._pending: dict[str, dict[str, Any]] = {}
         self._offline: dict[str, dict[str, Any]] = {}
-        self._needs_read = False
+        self._fallbacks: set[tuple[str, str]] = set()
+        self._aliases: dict[str, str] = {}
         self._predictions: dict[str, dict[str, Any]] = {}
 
     async def _async_setup(self) -> None:
@@ -224,7 +225,7 @@ class LiveboxDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Stop listening to the events of the Livebox."""
         if self._events_debouncer is not None:
             self._pending.clear()
-            self._needs_read = False
+            self._fallbacks.clear()
             self._events_debouncer.async_shutdown()
             self._events_debouncer = None
         if self._events_task is not None:
@@ -264,12 +265,17 @@ class LiveboxDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         obj = data["object"]
         handler = str(data.get("handler", ""))
         key = handler.removeprefix("Devices.Device.").upper()
-        if (
-            not handler.startswith("Devices.Device.")
-            or obj.get("reason") != "changed"
-            or (key not in self.data["devices"] and key not in self._offline)
-        ):
-            self._needs_read = True
+        reason = str(obj.get("reason", ""))
+        if not handler.startswith("Devices.Device.") or not key or "." in key:
+            self._fallbacks.add(("unsupported_handler", ""))
+        elif reason.endswith("device_added"):
+            self._fallbacks.add(("device_added", key))
+        elif reason.endswith("device_deleted"):
+            self._fallbacks.add(("device_deleted", key))
+        elif reason != "changed":
+            self._fallbacks.add(("unsupported_event", key))
+        elif key not in self.data["devices"] and key not in self._offline:
+            self._fallbacks.add(("unknown_device", key))
         else:
             attrs = obj["attributes"]
             patch = self._pending.setdefault(key, {})
@@ -278,15 +284,15 @@ class LiveboxDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if value in ("0", "1", "True", "False"):
                     patch["Active"] = value in ("1", "True")
                 else:
-                    self._needs_read = True
+                    self._fallbacks.add(("invalid_active", key))
             if "IPAddress" in attrs:
                 try:
                     patch["IPAddress"] = str(ip_address(str(attrs["IPAddress"])))
                 except ValueError:
-                    self._needs_read = True
+                    self._fallbacks.add(("invalid_ip", key))
         self._events_debouncer.async_schedule_call()
 
-    def _apply_changes(self, changes: dict[str, dict[str, Any]]) -> bool:
+    def _apply_changes(self, changes: dict[str, dict[str, Any]]) -> None:
         """Apply a complete batch or request an authoritative device snapshot."""
         devices = self.data["devices"].copy()
         active_only = (
@@ -296,8 +302,12 @@ class LiveboxDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         delta = 0
         for key, patch in changes.items():
             previous = devices.get(key) or self._offline.get(key)
-            if not previous or "wifi" not in str(previous.get("Tags", "")).split():
-                return False
+            if not previous:
+                self._fallbacks.add(("unknown_device", key))
+                continue
+            if "wifi" not in str(previous.get("Tags", "")).split():
+                self._fallbacks.add(("non_wifi", key))
+                continue
             updated = previous | patch
             if active_only and not updated.get("Active"):
                 if key in devices:
@@ -306,6 +316,8 @@ class LiveboxDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             else:
                 delta += int(key not in devices)
                 devices[key] = updated
+        if self._fallbacks:
+            return
         for key, patch in changes.items():
             if key in devices:
                 self._offline.pop(key, None)
@@ -318,7 +330,6 @@ class LiveboxDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._devices_revision += 1
         self.event_stats["avoided_reads"] += 1
         self.async_update_listeners()
-        return True
 
     def _reconcile(self, devices: dict[str, Any]) -> None:
         """Compare final pushed values with the next successful snapshot."""
@@ -337,10 +348,26 @@ class LiveboxDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def _async_refresh_devices(self) -> None:
         """Use the device endpoint only for incomplete batches."""
         changes, self._pending = self._pending, {}
-        needs_read, self._needs_read = self._needs_read, False
-        if not needs_read and changes and self._apply_changes(changes):
+        if changes:
+            self._apply_changes(changes)
+        if not self._fallbacks:
             return
+
+        # A single read can cover several reasons and devices in the same batch.
         self.event_stats["fallback_reads"] += 1
+        for reason in {reason for reason, _ in self._fallbacks}:
+            self.event_stats[f"fallback.{reason}"] += 1
+        for reason, key in sorted(self._fallbacks):
+            if not key:
+                continue
+            if key not in self._aliases and len(self._aliases) >= 256:
+                alias = "other"
+            else:
+                alias = self._aliases.setdefault(
+                    key, f"device_{len(self._aliases) + 1}"
+                )
+            self.event_stats[f"fallback.{reason}.{alias}"] += 1
+        self._fallbacks.clear()
         devices, device_counters = await self.async_get_devices(
             self.config_entry.options.get(CONF_LAN_TRACKING, DEFAULT_LAN_TRACKING),
             self.config_entry.options.get(CONF_WIFI_TRACKING, DEFAULT_WIFI_TRACKING),

@@ -388,3 +388,30 @@ async def test_departure_timer(
     async_fire_time_changed(hass, now + timedelta(seconds=11))
     await hass.async_block_till_done()
     assert _state(hass, "device_tracker.phone") == ("home" if reconnect else "not_home")
+
+
+async def test_fallback_reasons(
+    hass: HomeAssistant,
+    config_entry: ConfigEntry,
+    channel: FakeChannel,
+    AIOSysbus: AsyncMock | MagicMock,
+) -> None:
+    """Count each reason once per read and keep device labels anonymous."""
+    await _setup(hass, config_entry)
+    reads = AIOSysbus.devices.async_get_devices
+    reads.reset_mock()
+    bad = _changed(PHONE, Active="?", IPAddress="")
+    await channel.push(hass, [bad, bad, _changed(TABLET, Active="1")])
+    reads.assert_awaited_once()
+    stats = config_entry.runtime_data.event_stats
+    assert stats["fallback_reads"] == 1
+    assert stats["fallback.invalid_active"] == stats["fallback.invalid_ip"] == 1
+    assert stats["fallback.invalid_active.device_1"] == 1
+    assert stats["fallback.unknown_device.device_2"] == 1
+    await channel.push(hass, [_changed(PHONE, IPAddress="invalid")])
+    assert stats["fallback.invalid_ip.device_1"] == 2
+    assert stats["fallback_reads"] == 2
+    assert PHONE not in str(stats) and TABLET not in str(stats)
+    await channel.push(hass, [_changed(PHONE, Active="0")])
+    assert reads.await_count == 2
+    assert _state(hass, "device_tracker.phone") == "not_home"
