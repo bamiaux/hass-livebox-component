@@ -363,6 +363,7 @@ async def async_get_config_entry_diagnostics(
             "data": async_redact_data(entry.data, TO_REDACT),
             "options": async_redact_data(entry.options, TO_REDACT),
         },
+        "push_stats": dict(coordinator.event_stats),
         "data": async_redact_data(coordinator.data, TO_REDACT),
         "api_raw": async_redact_data(api_raw, TO_REDACT),
         "events": (

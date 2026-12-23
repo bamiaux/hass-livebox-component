@@ -138,7 +138,9 @@ async def test_events_refresh_devices(
 
     phone["Active"] = False
     AIOSysbus.__devices["status"].append(_device(TABLET, "Tablet"))
-    await channel.push(hass, [_changed(PHONE, Active="0")])
+    await channel.push(
+        hass, [_changed(PHONE, Active="0"), _changed(TABLET, Active="1")]
+    )
     assert _state(hass, "device_tracker.phone") == "not_home"
     assert _state(hass, "device_tracker.tablet") == "home"
     assert config_entry.runtime_data.data["count_wireless_devices"] == count
@@ -156,7 +158,7 @@ async def test_events_are_grouped_and_filtered(
     AIOSysbus: AsyncMock | MagicMock,
     channel: FakeChannel,
 ) -> None:
-    """A band change reads the devices once, unrelated events never do."""
+    """Band changes and unrelated events require no device reads."""
     await _setup(hass, config_entry)
     get_devices = AIOSysbus.devices.async_get_devices
     get_devices.reset_mock()
@@ -175,7 +177,7 @@ async def test_events_are_grouped_and_filtered(
     get_devices.assert_not_awaited()
 
     await channel.push(hass, [_changed(PHONE, Active="0"), _changed(PHONE, Active="1")])
-    get_devices.assert_awaited_once()
+    get_devices.assert_not_awaited()
     assert _state(hass, "device_tracker.phone") == "home"
 
     get_devices.reset_mock()
@@ -195,7 +197,7 @@ async def test_failed_refresh_keeps_devices(
     await _setup(hass, config_entry)
     AIOSysbus.devices.async_get_devices.side_effect = RetrieveFailed("boom")
 
-    await channel.push(hass, [_changed(PHONE, Active="0")])
+    await channel.push(hass, [_changed(PHONE, Active="unknown")])
 
     assert _state(hass, "device_tracker.phone") == "home"
 
@@ -314,11 +316,50 @@ async def test_livebox_6_capture(
             active = event["data"]["object"]["attributes"].get("Active")
             if active is not None:
                 phone["Active"] = active == "1"
-        reads = get_devices.await_count
+        reads = config_entry.runtime_data.event_stats["avoided_reads"]
         await channel.push(hass, events)
-        if get_devices.await_count > reads:
+        if config_entry.runtime_data.event_stats["avoided_reads"] > reads:
             states.append(_state(hass, "device_tracker.phone"))
 
     # Statistics and other updates never read the devices.
     assert states == ["not_home", "home", "not_home", "home"]
-    assert get_devices.await_count == 4
+    get_devices.assert_not_awaited()
+
+
+async def test_local_changes_and_reconciliation(
+    hass: HomeAssistant,
+    config_entry: ConfigEntry,
+    AIOSysbus: AsyncMock | MagicMock,
+    channel: FakeChannel,
+) -> None:
+    """A known phone returns after a poll and stale IP data is corrected."""
+    await _setup(hass, config_entry)
+    coordinator = config_entry.runtime_data
+    phone = AIOSysbus.__devices["status"][-1]
+    count = coordinator.data["count_wireless_devices"]
+    reads = AIOSysbus.devices.async_get_devices
+    reads.reset_mock()
+    await channel.push(hass, [_changed(PHONE, Active="0")])
+    assert coordinator.data["count_wireless_devices"] == count - 1
+    reads.assert_not_awaited()
+    phone["Active"] = False
+    await coordinator.async_refresh()
+    assert coordinator.event_stats["Active_checked"] == 1
+    reads.reset_mock()
+    await channel.push(
+        hass,
+        [
+            _changed(PHONE, IPAddress="192.0.2.1"),
+            _changed(PHONE, Active=True),
+        ],
+    )
+    reads.assert_not_awaited()
+    assert coordinator.data["devices"][PHONE]["IPAddress"] == "192.0.2.1"
+    assert coordinator.data["count_wireless_devices"] == count
+    assert _state(hass, "device_tracker.phone") == "home"
+    phone.update(Active=True, IPAddress="192.0.2.2")
+    await coordinator.async_refresh()
+    assert coordinator.data["devices"][PHONE]["IPAddress"] == "192.0.2.2"
+    assert coordinator.event_stats["IPAddress_mismatch"] == 1
+    assert coordinator.event_stats["Active_mismatch"] == 0
+    assert coordinator.event_stats["avoided_reads"] == 2
