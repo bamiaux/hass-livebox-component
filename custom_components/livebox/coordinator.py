@@ -2,7 +2,6 @@
 
 import asyncio
 import logging
-from collections import Counter
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from ipaddress import ip_address
@@ -46,8 +45,10 @@ from .const import (
     DOMAIN,
 )
 from .helpers import find_item
+from .push_stats import PushStats, traffic_trace
 
 _LOGGER = logging.getLogger(__name__)
+
 SCAN_INTERVAL = timedelta(minutes=1)
 LOGOUT_TIMEOUT = 10
 TOPOLOGY_SCAN_INTERVAL = timedelta(minutes=5)
@@ -138,21 +139,21 @@ class LiveboxDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._saved_session: dict[str, Any] | None = None
         self._events_task: asyncio.Task[None] | None = None
         self._events_debouncer: Debouncer[Any] | None = None
-        # Incremented each time an event refreshed the devices.
-        self._devices_revision = 0
-        self.event_stats: Counter[str] = Counter()
+        self._stats = PushStats()
+        self.event_stats = self._stats.counts
+        self._changed_at: dict[str, float] = {}
         self._pending: dict[str, dict[str, Any]] = {}
-        self._offline: dict[str, dict[str, Any]] = {}
+        self._known: dict[str, dict[str, Any]] = {}
         self._fallbacks: set[tuple[str, str]] = set()
-        self._aliases: dict[str, str] = {}
-        self._predictions: dict[str, dict[str, Any]] = {}
 
     async def _async_setup(self) -> None:
         """Coordinator setup."""
         self.api = AIOSysbus(
             username=self.config_entry.data[CONF_USERNAME],
             password=self.config_entry.data[CONF_PASSWORD],
-            session=async_create_clientsession(self.hass),
+            session=async_create_clientsession(
+                self.hass, trace_configs=[traffic_trace(self.event_stats)]
+            ),
             host=self.config_entry.data[CONF_HOST],
             port=self.config_entry.data[CONF_PORT],
             use_tls=self.config_entry.data.get(CONF_USE_TLS, False),
@@ -208,6 +209,8 @@ class LiveboxDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             CONF_PUSH_EVENTS, DEFAULT_PUSH_EVENTS
         ):
             return
+        self._known.update(self.data["devices"])
+        self._stats.baseline(self.data["devices"])
         self._events_debouncer = Debouncer(
             self.hass,
             _LOGGER,
@@ -251,13 +254,18 @@ class LiveboxDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if self.hass.loop.time() - start > EVENTS_MAX_RETRY_DELAY:
                     delay = EVENTS_RETRY_DELAY
                 _LOGGER.debug("Events lost, retry in %s s: %s", delay, error)
+            self.event_stats["channel_reconnects"] += 1
             await asyncio.sleep(delay)
+            if self._events_debouncer is not None:
+                self._fallbacks.add(("resync", ""))
+                self._events_debouncer.async_schedule_call()
             delay = min(delay * 2, EVENTS_MAX_RETRY_DELAY)
 
     @callback
     def _handle_event(self, event: dict[str, Any]) -> None:
         """Merge connection changes until the debounce interval expires."""
         self.event_stats["received"] += 1
+        self._stats.observe(event, self.hass.loop.time())
         if self._events_debouncer is None or not _is_connection_event(event):
             return
         self.event_stats["connection"] += 1
@@ -269,12 +277,15 @@ class LiveboxDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if not handler.startswith("Devices.Device.") or not key or "." in key:
             self._fallbacks.add(("unsupported_handler", ""))
         elif reason.endswith("device_added"):
+            if key in self._known and self._known[key].get("Active"):
+                self.event_stats["known_add"] += 1
+                return
             self._fallbacks.add(("device_added", key))
         elif reason.endswith("device_deleted"):
             self._fallbacks.add(("device_deleted", key))
         elif reason != "changed":
             self._fallbacks.add(("unsupported_event", key))
-        elif key not in self.data["devices"] and key not in self._offline:
+        elif key not in self.data["devices"] and key not in self._known:
             self._fallbacks.add(("unknown_device", key))
         else:
             attrs = obj["attributes"]
@@ -286,6 +297,11 @@ class LiveboxDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 else:
                     self._fallbacks.add(("invalid_active", key))
             if "IPAddress" in attrs:
+                if attrs["IPAddress"] in ("", None):
+                    patch["IPAddress"] = None
+                    self.event_stats["empty_ip"] += 1
+                    self._events_debouncer.async_schedule_call()
+                    return
                 try:
                     patch["IPAddress"] = str(ip_address(str(attrs["IPAddress"])))
                 except ValueError:
@@ -299,55 +315,79 @@ class LiveboxDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.config_entry.options.get(CONF_DISPLAY_DEVICES, DEFAULT_DISPLAY_DEVICES)
             != DISPLAY_DEVICES_ALL
         )
-        delta = 0
+        now = self.hass.loop.time()
         for key, patch in changes.items():
-            previous = devices.get(key) or self._offline.get(key)
-            if not previous:
-                self._fallbacks.add(("unknown_device", key))
+            previous = self._known.get(key)
+            if not previous or "wifi" not in str(previous.get("Tags", "")).split():
+                self._fallbacks.add(("non_wifi" if previous else "unknown_device", key))
                 continue
-            if "wifi" not in str(previous.get("Tags", "")).split():
-                self._fallbacks.add(("non_wifi", key))
-                continue
+            if patch.get("Active") is False and active_only:
+                patch.setdefault("IPAddress", None)
             updated = previous | patch
+            self._changed_at[key] = now
+            for field, value in patch.items():
+                self._stats.pending[key, field] = (value, now)
+            if updated == previous:
+                self.event_stats["duplicates"] += 1
+                continue
+            if updated.get("Active") != previous.get("Active"):
+                self._stats.presence(key, bool(updated.get("Active")), now)
+            self._known[key] = updated
             if active_only and not updated.get("Active"):
-                if key in devices:
-                    delta -= 1
-                    del devices[key]
+                devices.pop(key, None)
             else:
-                delta += int(key not in devices)
                 devices[key] = updated
-        if self._fallbacks:
-            return
-        for key, patch in changes.items():
-            if key in devices:
-                self._offline.pop(key, None)
-            else:
-                previous = self.data["devices"].get(key) or self._offline[key]
-                self._offline[key] = previous | patch
-            self._predictions.setdefault(key, {}).update(patch)
-        self.data["devices"] = devices
-        self.data["count_wireless_devices"] += delta
-        self._devices_revision += 1
-        self.event_stats["avoided_reads"] += 1
-        self.async_update_listeners()
+        if not self._fallbacks:
+            self.event_stats["avoided_reads"] += 1
+        if devices != self.data["devices"]:
+            self.data["count_wireless_devices"] += len(devices) - len(
+                self.data["devices"]
+            )
+            self.data["devices"] = devices
+            self.async_update_listeners()
 
-    def _reconcile(self, devices: dict[str, Any]) -> None:
-        """Compare final pushed values with the next successful snapshot."""
-        for key, fields in self._predictions.items():
-            for field, expected in fields.items():
-                if field == "IPAddress" and key not in devices:
-                    continue
-                actual = devices.get(key, {}).get(field, False)
-                self.event_stats[f"{field}_checked"] += 1
-                if actual != expected:
-                    self.event_stats[f"{field}_mismatch"] += 1
-        self._predictions.clear()
-        for key in devices:
-            self._offline.pop(key, None)
+    def _reconcile(
+        self, devices: dict[str, Any], counters: dict[str, int], started: float
+    ) -> None:
+        """Merge newer device changes without discarding unrelated snapshot rows."""
+        now = self.hass.loop.time()
+        self._stats.compare(devices, started, now)
+        for key in self._known.keys() | devices.keys():
+            if self._changed_at.get(key, -1) >= started:
+                current = self.data["devices"].get(key)
+                previous = devices.pop(key, None)
+                if current is not None:
+                    devices[key] = current
+                for row, delta in ((previous, -1), (current, 1)):
+                    if row is not None:
+                        if "wifi" in str(row.get("Tags", "")).split():
+                            counters["wireless"] += delta
+                        elif self.config_entry.options.get(
+                            CONF_LAN_TRACKING, DEFAULT_LAN_TRACKING
+                        ):
+                            counters["wired"] += delta
+                self.event_stats["protected_rows"] += 1
+                continue
+            old = self._known.get(key)
+            row = devices.get(key)
+            if row is None and old is not None:
+                row = old | {"Active": False, "IPAddress": None}
+            if row is not None and row != old:
+                if old and row.get("Active") != old.get("Active"):
+                    self._stats.presence(key, bool(row.get("Active")), now)
+                    direction = "arrival" if row.get("Active") else "departure"
+                    self.event_stats[
+                        f"correction.{direction}.{self._stats.alias(key)}"
+                    ] += 1
+                self._known[key] = row
+                self._changed_at[key] = now
 
     async def _async_refresh_devices(self) -> None:
         """Use the device endpoint only for incomplete batches."""
         changes, self._pending = self._pending, {}
+        for key, patch in changes.items():
+            if "Active" in patch and key in self._known:
+                self._fallbacks.discard(("device_added", key))
         if changes:
             self._apply_changes(changes)
         if not self._fallbacks:
@@ -360,25 +400,20 @@ class LiveboxDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         for reason, key in sorted(self._fallbacks):
             if not key:
                 continue
-            if key not in self._aliases and len(self._aliases) >= 256:
-                alias = "other"
-            else:
-                alias = self._aliases.setdefault(
-                    key, f"device_{len(self._aliases) + 1}"
-                )
+            alias = self._stats.alias(key)
             self.event_stats[f"fallback.{reason}.{alias}"] += 1
         self._fallbacks.clear()
+        started = self.hass.loop.time()
         devices, device_counters = await self.async_get_devices(
             self.config_entry.options.get(CONF_LAN_TRACKING, DEFAULT_LAN_TRACKING),
             self.config_entry.options.get(CONF_WIFI_TRACKING, DEFAULT_WIFI_TRACKING),
             set(self.data["topology_repeaters"]),
         )
-        if not devices:
-            # Also the result of a failed request: leave it to the next update.
+        if not device_counters["valid"]:
+            self.event_stats["snapshot_errors"] += 1
             return
-        self._reconcile(devices)
+        self._reconcile(devices, device_counters, started)
         await self.async_detect_new_dvices(devices)
-        self._devices_revision += 1
         self.data.update(
             devices=devices,
             count_wired_devices=device_counters["wired"],
@@ -434,15 +469,13 @@ class LiveboxDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 CONF_WAN_ACCESS, DEFAULT_WAN_ACCESS
             )
             topology_via_device, topology_repeaters = await self.async_get_topology()
-            devices_revision = self._devices_revision
+            started = self.hass.loop.time()
             devices, device_counters = await self.async_get_devices(
                 lan_tracking, wifi_tracking, set(topology_repeaters)
             )
             callers, cmissed = await self.async_get_callers()
 
-            await self.async_detect_new_dvices(devices)
-
-            data = {
+            data: dict[str, Any] = {
                 "cmissed": cmissed,
                 "callers": callers,
                 "devices": devices,
@@ -476,13 +509,21 @@ class LiveboxDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "devices_traffic": await self.async_get_devices_traffic(devices),
             }
             await self._async_save_session()
-            if self._devices_revision != devices_revision:
-                # An event refreshed the devices during this update.
-                for key in ("devices", "count_wired_devices", "count_wireless_devices"):
-                    data[key] = self.data[key]
-            elif devices and self._events_task is not None:
-                self.event_stats["regular_reads"] += 1
-                self._reconcile(devices)
+            if self._events_task is not None:
+                if device_counters["valid"]:
+                    self.event_stats["regular_reads"] += 1
+                    self._reconcile(devices, device_counters, started)
+                    data["count_wired_devices"] = device_counters["wired"]
+                    data["count_wireless_devices"] = device_counters["wireless"]
+                else:
+                    self.event_stats["snapshot_errors"] += 1
+                    for key in (
+                        "devices",
+                        "count_wired_devices",
+                        "count_wireless_devices",
+                    ):
+                        data[key] = self.data[key]
+            await self.async_detect_new_dvices(data["devices"])
             return data
         except AuthenticationFailed as error:
             raise ConfigEntryAuthFailed(
@@ -551,6 +592,10 @@ class LiveboxDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         devices = (
             await self._make_request(self.api.devices.async_get_devices, parameters)
         ).get("status", {})
+        device_counters["valid"] = int(
+            isinstance(devices, dict)
+            and all(isinstance(devices.get(k), list) for k in ("wifi", "eth"))
+        )
         _LOGGER.debug("Fetch Devices: %s", devices)
         if isinstance(devices, dict) and isinstance(devices.get("eth"), list):
             # Wired clients may be tagged wifi_bridge without edev (issue #364),

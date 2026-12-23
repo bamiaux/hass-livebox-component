@@ -400,7 +400,7 @@ async def test_fallback_reasons(
     await _setup(hass, config_entry)
     reads = AIOSysbus.devices.async_get_devices
     reads.reset_mock()
-    bad = _changed(PHONE, Active="?", IPAddress="")
+    bad = _changed(PHONE, Active="?", IPAddress="malformed")
     await channel.push(hass, [bad, bad, _changed(TABLET, Active="1")])
     reads.assert_awaited_once()
     stats = config_entry.runtime_data.event_stats
@@ -414,4 +414,84 @@ async def test_fallback_reasons(
     assert PHONE not in str(stats) and TABLET not in str(stats)
     await channel.push(hass, [_changed(PHONE, Active="0")])
     assert reads.await_count == 2
+    assert _state(hass, "device_tracker.phone") == "not_home"
+
+
+async def test_independent_snapshot_rows(
+    hass: HomeAssistant,
+    config_entry: ConfigEntry,
+    AIOSysbus: MagicMock,
+    channel: FakeChannel,
+) -> None:
+    """An event during polling cannot suppress another device's departure."""
+    tablet = _device(TABLET, "Tablet")
+    AIOSysbus.__devices["status"].append(tablet)
+    await _setup(hass, config_entry)
+    tablet["Active"] = False
+    wan = AIOSysbus.nmc.async_get_wan_status
+    status = wan.return_value
+
+    async def leave() -> dict[str, Any]:
+        await channel.push(hass, [_changed(PHONE, Active="0")])
+        return status
+
+    wan.side_effect = leave
+    await config_entry.runtime_data.async_refresh()
+    assert _state(hass, "device_tracker.phone") == "not_home"
+    assert _state(hass, "device_tracker.tablet") == "not_home"
+    assert config_entry.runtime_data.event_stats["protected_rows"] == 1
+    reads = AIOSysbus.devices.async_get_devices
+    reads.reset_mock()
+    added = _changed(TABLET)
+    added["data"]["object"]["reason"] = "wifi_device_added"
+    await channel.push(hass, [added, _changed(TABLET, Active="1", IPAddress="")])
+    assert _state(hass, "device_tracker.tablet") == "home"
+    await channel.push(hass, [added, _changed(TABLET, Active="1")])
+    reads.assert_not_awaited()
+    assert config_entry.runtime_data.event_stats["duplicates"] == 1
+
+
+async def test_shadow_only(
+    hass: HomeAssistant,
+    config_entry: ConfigEntry,
+    AIOSysbus: MagicMock,
+    channel: FakeChannel,
+) -> None:
+    """A contradictory nested event is measured without affecting presence."""
+    await _setup(hass, config_entry)
+    event = _changed(PHONE)
+    event["data"]["object"] = {
+        "reason": "device_updated",
+        "attributes": {PHONE: {"Active": False}},
+    }
+    await channel.push(hass, [event])
+    assert _state(hass, "device_tracker.phone") == "home"
+    await config_entry.runtime_data.async_refresh()
+    stats = config_entry.runtime_data.event_stats
+    assert stats["device_updated_checked"] == 1
+    assert stats["device_updated_mismatch"] == 1
+    assert stats["mismatch.device_updated.missed_arrival.device_1"] == 1
+    assert PHONE not in str(stats)
+
+
+async def test_missing_shadow_signal(
+    hass: HomeAssistant,
+    config_entry: ConfigEntry,
+    AIOSysbus: MagicMock,
+    channel: FakeChannel,
+) -> None:
+    """Track silent streams separately from conflicting predictions."""
+    await _setup(hass, config_entry)
+    event = _changed(PHONE)
+    event["data"]["object"] = {
+        "reason": "device_updated",
+        "attributes": {PHONE: {"Active": False}},
+    }
+    await channel.push(hass, [event])
+    AIOSysbus.__devices["status"][-1]["Active"] = False
+    await config_entry.runtime_data.async_refresh()
+    stats = config_entry.runtime_data.event_stats
+    assert stats["wifi_transitions"] == 1
+    assert stats["device_updated.matched"] == 1
+    assert stats["wifi_device_updated.missing"] == stats["Active.missing"] == 1
     assert _state(hass, "device_tracker.phone") == "not_home"
