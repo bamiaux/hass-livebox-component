@@ -1,8 +1,8 @@
 """The tests for the bbox component."""
 
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from typing import cast
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from freezegun.api import FrozenDateTimeFactory
@@ -11,6 +11,7 @@ from homeassistant.const import STATE_HOME, STATE_NOT_HOME
 from homeassistant.core import HomeAssistant, State
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from pytest_homeassistant_custom_component.common import async_fire_time_changed
 
 from custom_components.livebox.const import (
     CONF_DISPLAY_DEVICES,
@@ -56,21 +57,16 @@ async def test_device_tracker(
     # Disable device PC-408
     AIOSysbus.__devices["status"][69]["Active"] = False
     AIOSysbus.__devices["status"][69]["IPAddress"] = None
-    with (
-        patch("custom_components.livebox.device_tracker.datetime") as mock_datetime,
-    ):
-        mock_datetime.today.return_value = datetime(9999, 1, 1, 12, 0, 0)
-        mock_datetime.side_effect = lambda *a, **kw: datetime(*a, **kw)
+    await config_entry.runtime_data.async_request_refresh()
+    await hass.async_block_till_done()
+    assert hass.states.is_state("device_tracker.pc_408", STATE_HOME)
+    async_fire_time_changed(hass, datetime.now(UTC) + timedelta(seconds=301))
+    await hass.async_block_till_done()
 
-        # Trigger a refresh of the coordinator
-        coordinator = config_entry.runtime_data
-        await coordinator.async_request_refresh()
-        await hass.async_block_till_done()
-
-        state = hass.states.get("device_tracker.pc_408")
-        assert state is not None
-        assert state.state == STATE_NOT_HOME
-        assert state.attributes.get("ip") is None
+    state = hass.states.get("device_tracker.pc_408")
+    assert state is not None
+    assert state.state == STATE_NOT_HOME
+    assert state.attributes.get("ip") is None
 
 
 @pytest.mark.parametrize("AIOSysbus", ["7"], indirect=True)

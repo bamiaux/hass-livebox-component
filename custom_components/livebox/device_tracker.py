@@ -1,7 +1,8 @@
 """Support for the Livebox platform."""
 
 import logging
-from datetime import datetime, timedelta
+from collections.abc import Callable
+from datetime import datetime
 from typing import Any, cast
 
 # Import from the package, not from its submodules, which are not a stable
@@ -15,6 +16,7 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity import EntityDescription
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.event import async_call_later
 
 from . import LiveboxConfigEntry
 from .const import CONF_TRACKING_TIMEOUT, DEFAULT_TRACKING_TIMEOUT, DOMAIN
@@ -183,7 +185,8 @@ class LiveboxDeviceScannerEntity(LiveboxEntity, ScannerEntity):
         super().__init__(coordinator, description)
         self._device = device
         self._device_key = cast(str | None, device.get("Key"))
-        self._old_status = datetime.today()
+        self._cancel_departure: Callable[[], None] | None = None
+        self.async_on_remove(self._clear_departure)
         self._attr_is_connected = device.get("Active", False)
         self._attr_source_type = SourceType.ROUTER
         self._attr_translation_key = DEVICE_TYPE_TRANSLATION_KEYS.get(
@@ -216,17 +219,19 @@ class LiveboxDeviceScannerEntity(LiveboxEntity, ScannerEntity):
     @property
     def is_connected(self) -> bool:
         """Return true if the device is connected to the network via router."""
-        timeout_tracking = self.coordinator.config_entry.options.get(
-            CONF_TRACKING_TIMEOUT, DEFAULT_TRACKING_TIMEOUT
-        )
-        status: bool = self._device.get("Active", False)
-        if status is True:
-            self._old_status = datetime.today() + timedelta(seconds=timeout_tracking)
-        if status is False and self._old_status > datetime.today():
-            _LOGGER.debug("%s will be disconnected at %s", self.name, self._old_status)
-            return True
-        _LOGGER.debug("Is Connected: %s", status)
-        return status
+        return self._attr_is_connected
+
+    @callback
+    def _clear_departure(self) -> None:
+        if self._cancel_departure is not None:
+            self._cancel_departure()
+            self._cancel_departure = None
+
+    @callback
+    def _depart(self, now: datetime) -> None:
+        self._cancel_departure = None
+        self._attr_is_connected = False
+        self.async_write_ha_state()
 
     # ScannerEntity creates no device; every Livebox client gets its own, linked
     # to the Livebox or the repeater it is connected to.
@@ -247,6 +252,19 @@ class LiveboxDeviceScannerEntity(LiveboxEntity, ScannerEntity):
         self._device = self.coordinator.data.get("devices", {}).get(
             self._device_key, {}
         )
+        if self._device.get("Active"):
+            self._clear_departure()
+            self._attr_is_connected = True
+        elif self._attr_is_connected and self._cancel_departure is None:
+            delay = self.coordinator.config_entry.options.get(
+                CONF_TRACKING_TIMEOUT, DEFAULT_TRACKING_TIMEOUT
+            )
+            if delay > 0:
+                self._cancel_departure = async_call_later(
+                    self.hass, delay, self._depart
+                )
+            else:
+                self._attr_is_connected = False
         self._attr_ip_address = self._device.get("IPAddress")
         self._async_update_via_device(self._device_key)
         self.async_write_ha_state()

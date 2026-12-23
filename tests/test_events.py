@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -10,6 +11,7 @@ from aiosysbus import EventChannel
 from aiosysbus.exceptions import RetrieveFailed
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from pytest_homeassistant_custom_component.common import async_fire_time_changed
 from pytest_homeassistant_custom_component.components.diagnostics import (
     get_diagnostics_for_config_entry,
 )
@@ -93,14 +95,16 @@ def mock_channel(AIOSysbus: MagicMock) -> Iterator[FakeChannel]:
         yield AIOSysbus.event_channel
 
 
-async def _setup(hass: HomeAssistant, config_entry: ConfigEntry) -> None:
+async def _setup(
+    hass: HomeAssistant, config_entry: ConfigEntry, timeout: int = 0
+) -> None:
     """Set up the integration with the option on."""
     hass.config_entries.async_update_entry(
         config_entry,
         options={
             **config_entry.options,
             CONF_PUSH_EVENTS: True,
-            CONF_TRACKING_TIMEOUT: 0,
+            CONF_TRACKING_TIMEOUT: timeout,
         },
     )
     await hass.config_entries.async_setup(config_entry.entry_id)
@@ -363,3 +367,24 @@ async def test_local_changes_and_reconciliation(
     assert coordinator.event_stats["IPAddress_mismatch"] == 1
     assert coordinator.event_stats["Active_mismatch"] == 0
     assert coordinator.event_stats["avoided_reads"] == 2
+
+
+@pytest.mark.parametrize("reconnect", [True, False])
+async def test_departure_timer(
+    hass: HomeAssistant,
+    config_entry: ConfigEntry,
+    channel: FakeChannel,
+    reconnect: bool,
+) -> None:
+    """A disconnect expires without polling unless a reconnect cancels it."""
+    await _setup(hass, config_entry, timeout=10)
+    await channel.push(hass, [_changed(PHONE, Active="0")])
+    now = datetime.now(UTC)
+    async_fire_time_changed(hass, now + timedelta(seconds=8))
+    await hass.async_block_till_done()
+    assert _state(hass, "device_tracker.phone") == "home"
+    if reconnect:
+        await channel.push(hass, [_changed(PHONE, Active="1")])
+    async_fire_time_changed(hass, now + timedelta(seconds=11))
+    await hass.async_block_till_done()
+    assert _state(hass, "device_tracker.phone") == ("home" if reconnect else "not_home")
