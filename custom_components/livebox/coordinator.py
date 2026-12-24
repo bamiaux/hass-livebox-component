@@ -321,9 +321,15 @@ class LiveboxDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if not previous or "wifi" not in str(previous.get("Tags", "")).split():
                 self._fallbacks.add(("non_wifi" if previous else "unknown_device", key))
                 continue
-            if patch.get("Active") is False and active_only:
-                patch.setdefault("IPAddress", None)
             updated = previous | patch
+            if (
+                patch.get("Active") is False
+                and active_only
+                and "IPAddress" not in patch
+            ):
+                self._stats.pending.pop((key, "IPAddress"), None)
+                self.event_stats["inferred_ip_clear"] += 1
+                updated["IPAddress"] = None
             self._changed_at[key] = now
             for field, value in patch.items():
                 self._stats.pending[key, field] = (value, now)
@@ -347,11 +353,15 @@ class LiveboxDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.async_update_listeners()
 
     def _reconcile(
-        self, devices: dict[str, Any], counters: dict[str, int], started: float
+        self,
+        devices: dict[str, Any],
+        counters: dict[str, int],
+        started: float,
+        source: str,
     ) -> None:
         """Merge newer device changes without discarding unrelated snapshot rows."""
         now = self.hass.loop.time()
-        self._stats.compare(devices, started, now)
+        self._stats.compare(devices, started, now, source)
         for key in self._known.keys() | devices.keys():
             if self._changed_at.get(key, -1) >= started:
                 current = self.data["devices"].get(key)
@@ -412,7 +422,7 @@ class LiveboxDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if not device_counters["valid"]:
             self.event_stats["snapshot_errors"] += 1
             return
-        self._reconcile(devices, device_counters, started)
+        self._reconcile(devices, device_counters, started, "fallback")
         await self.async_detect_new_dvices(devices)
         self.data.update(
             devices=devices,
@@ -512,7 +522,7 @@ class LiveboxDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if self._events_task is not None:
                 if device_counters["valid"]:
                     self.event_stats["regular_reads"] += 1
-                    self._reconcile(devices, device_counters, started)
+                    self._reconcile(devices, device_counters, started, "regular")
                     data["count_wired_devices"] = device_counters["wired"]
                     data["count_wireless_devices"] = device_counters["wireless"]
                 else:

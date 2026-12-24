@@ -495,3 +495,24 @@ async def test_missing_shadow_signal(
     assert stats["device_updated.matched"] == 1
     assert stats["wifi_device_updated.missing"] == stats["Active.missing"] == 1
     assert _state(hass, "device_tracker.phone") == "not_home"
+
+
+async def test_disconnect_is_not_an_ip_prediction(
+    hass: HomeAssistant,
+    config_entry: ConfigEntry,
+    AIOSysbus: MagicMock,
+    channel: FakeChannel,
+) -> None:
+    """Clearing a cached IP locally must not count as a router IP event."""
+    AIOSysbus.__devices["status"][-1]["IPAddress"] = "192.0.2.1"
+    await _setup(hass, config_entry)
+    await channel.push(hass, [_changed(PHONE, Active="0")])
+    await channel.push(hass, [_changed(PHONE, Active="1")])
+    await config_entry.runtime_data.async_refresh()
+    stats = config_entry.runtime_data.event_stats
+    assert stats["inferred_ip_clear"] == 1
+    assert stats["IPAddress_checked"] == 0
+    await channel.push(hass, [_changed(PHONE, IPAddress="")])
+    await config_entry.runtime_data.async_refresh()
+    assert stats["IPAddress_checked"] == stats["IPAddress_mismatch"] == 1
+    assert stats["mismatch.IPAddress.missing_push.device_1"] == 1
